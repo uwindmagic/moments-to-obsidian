@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,7 +37,7 @@ class AlbumTests(unittest.TestCase):
                     rows.append(dict(x=x/1840, y=(y-offset)/1602, height=.02, text=label))
             file.with_suffix(".json").write_text(json.dumps(rows))
         prepare(self.folder)
-        return json.loads(self.manifest.read_text())
+        return json.loads(self.manifest.read_text(encoding="utf-8"))
 
     def approve(self, **fields):
         day = self.generate()[0]
@@ -53,13 +55,17 @@ class AlbumTests(unittest.TestCase):
 
     def test_preview_and_repeat(self):
         self.approve(text="在水面放一只纸船")
-        apply_plan(self.folder, self.diary)
+        output = StringIO()
+        with redirect_stdout(output):
+            apply_plan(self.folder, self.diary)
+        self.assertNotIn("纸船实验", output.getvalue())
+        self.assertIn("新建 1 追加 0", output.getvalue())
         self.assertFalse(list(self.diary.iterdir()))
         for _ in range(2):
             apply_plan(self.folder, self.diary, True)
         note = self.diary / "2002/2002-01-03 纸船实验.md"
-        self.assertEqual(note.read_text().count(TAG), 1)
-        self.assertIn("> 在水面放一只纸船", note.read_text())
+        self.assertEqual(note.read_text(encoding="utf-8").count(TAG), 1)
+        self.assertIn("> 在水面放一只纸船", note.read_text(encoding="utf-8"))
         self.assertEqual(len(list(self.diary.rglob("*.png"))), 1)
 
     def test_append_and_backup(self):
@@ -79,7 +85,7 @@ class AlbumTests(unittest.TestCase):
         for name in ("A", "B"):
             (year / f"2002-01-03 {name}.md").write_text(name)
         apply_plan(self.folder, self.diary, True)
-        self.assertEqual(sorted(p.read_text() for p in year.iterdir()), ["A", "B"])
+        self.assertEqual(sorted(p.read_text(encoding="utf-8") for p in year.iterdir()), ["A", "B"])
 
     def test_collision(self):
         self.approve()
@@ -101,7 +107,12 @@ class AlbumTests(unittest.TestCase):
 
     def test_symlink(self):
         self.approve()
-        (self.diary / "imgs").symlink_to(self.folder, target_is_directory=True)
+        try:
+            (self.diary / "imgs").symlink_to(self.folder, target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows 未允许创建符号链接")
+            raise
         with self.assertRaises(ValueError):
             apply_plan(self.folder, self.diary, True)
 
@@ -110,7 +121,7 @@ class AlbumTests(unittest.TestCase):
         # Two independent lines move by one scroll, at different heights.
         for i in range(2):
             f = self.folder / f"{i:05}.json"
-            rows = json.loads(f.read_text())
+            rows = json.loads(f.read_text(encoding="utf-8"))
             rows.append(dict(x=.4, y=(1320 - i*720)/1602, height=.02, text="合成示例"))
             f.write_text(json.dumps(rows))
         self.assertTrue(check_batch(self.folder))

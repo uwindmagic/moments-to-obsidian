@@ -27,10 +27,13 @@ def capture(folder, limit):
     if not 1 <= limit <= 3000:
         raise ValueError("屏数应为 1–3000")
     folder.mkdir(parents=True, exist_ok=False)
+    if os.name == "nt":
+        from windows_capture import capture_windows
+        return capture_windows(folder, limit)
     app = ROOT / "build/AlbumCapture.app"
     print("请在 5 秒内切到微信相册并把鼠标放在窗口中央", flush=True)
     subprocess.run(["open", "-n", "-W", str(app), "--args", str(folder), str(limit)], check=True)
-    print((folder / "status.txt").read_text())
+    print((folder / "status.txt").read_text(encoding="utf-8"))
 
 
 def shift(old, new):
@@ -64,7 +67,12 @@ def alignment(old, new, prev_rows, rows, height):
                and abs((a[k]["y"] - b[k]["y"]) * height - 720) < 10]
     if len(anchors) >= 2 and max(anchors) - min(anchors) > .02:
         return 720, len(anchors)
-    return shift(old, new), len(anchors)
+    offset = shift(old, new)
+    # Windows wheel distance depends on the system and the view.
+    matches = [a[k]["y"] for k in a.keys() & b.keys()
+               if abs(a[k]["x"] - b[k]["x"]) < .015
+               and abs((a[k]["y"] - b[k]["y"]) * height - offset) < 10]
+    return offset, len(matches) if matches and max(matches) - min(matches) > .02 else 0
 
 
 def frame_files(folder):
@@ -85,7 +93,7 @@ def check_batch(folder):
     previous = prev_rows = size = None
     duplicates, uncertain, moved = [], [], 0
     for f in images:
-        rows = json.loads(f.with_suffix(".json").read_text())
+        rows = json.loads(f.with_suffix(".json").read_text(encoding="utf-8"))
         with Image.open(f) as img:
             w, h = img.size
             if (size and size != img.size) or w < 1440 or h < 1480:
@@ -108,7 +116,7 @@ def check_batch(folder):
         previous, prev_rows = sample, rows
     status = folder / "status.txt"
     result = dict(frames=len(images), confirmed_moves=moved, repeats=duplicates,
-                  inspect=uncertain, status=status.read_text().strip() if status.exists() else "离线批次")
+                  inspect=uncertain, status=status.read_text(encoding="utf-8").strip() if status.exists() else "离线批次")
     print(json.dumps(result, ensure_ascii=False))
     return moved > 0 and not uncertain and not duplicates
 
@@ -155,7 +163,7 @@ def index_frames(folder):
     pos = 0
     previous = size = year = None
     for f in frame_files(folder):
-        rows = json.loads(f.with_suffix(".json").read_text())
+        rows = json.loads(f.with_suffix(".json").read_text(encoding="utf-8"))
         with Image.open(f) as image:
             w, h = image.size
             if (size and size != image.size) or w < 1440 or h < 1480:
@@ -236,7 +244,7 @@ def prepare(folder):
         hints = list(dict.fromkeys(t for v, _, t in words if start <= v < stop))
         title = next((t[:16] for t in hints if len(t) >= 4), "")
         records.append(dict(date=date, title=title, text="", hints=hints, approved=False))
-    (review / "days.json").write_text(json.dumps(records, ensure_ascii=False, indent=2))
+    (review / "days.json").write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"生成 {len(records)} 个日期，请核对首尾、年份、原文和截图")
 
 
@@ -255,7 +263,7 @@ def plan(folder, diary):
         if match:
             known.setdefault("%04d-%02d-%02d" % tuple(map(int, match.groups())), []).append(p)
     seen = set()
-    for r in json.loads((review / "days.json").read_text()):
+    for r in json.loads((review / "days.json").read_text(encoding="utf-8")):
         if r.get("approved") is not True:
             continue
         d = dt.date.fromisoformat(r["date"]).isoformat()
@@ -271,7 +279,7 @@ def plan(folder, diary):
         year = safe_child(diary, d[:4])
         notes = known.get(d, [])
         if len(notes) > 1:
-            print(d, "同日多篇，跳过")
+            print("同日多篇，跳过")
             continue
         note = safe_child(year, notes[0].name if notes else f"{d} {title}.md")
         if notes and note != notes[0]:
@@ -287,7 +295,7 @@ def plan(folder, diary):
                 raise ValueError(f"{d} 附件缺失")
             continue
         if "<!-- wechat-moment:" in original or TAG in original:
-            print(d, "已含其他朋友圈记录，跳过")
+            print("已含其他朋友圈记录，跳过")
             continue
         # Quote user-reviewed text. Keep unverified OCR hints out of the vault.
         body = "\n".join("> "+line for line in r.get("text", "").splitlines())
@@ -304,10 +312,11 @@ def apply_plan(folder, diary, write=False):
     actions = list(plan(folder, diary))
     print("写入" if write else "预览", len(actions), "篇")
     backup = folder / "backups" / dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    new = sum(action[1] is None for action in actions)
+    print("新建", new, "追加", len(actions)-new)
+    if not write:
+        return
     for note, old, data, source, asset in actions:
-        print("追加" if old is not None else "新建", note.name)
-        if not write:
-            continue
         note.parent.mkdir(exist_ok=True)
         asset.parent.mkdir(parents=True, exist_ok=True)
         if not asset.exists():
