@@ -1,0 +1,12 @@
+*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/Makefile
+!/moments.py
+!/requirements.txt
+!/mac/
+!/mac/Capture.swift
+!/mac/Info.plist
+!/tests/
+!/tests/test_moments.py
