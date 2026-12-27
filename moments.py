@@ -1,7 +1,6 @@
 """Local-only WeChat album capture, review and Markdown import."""
 import argparse
 import datetime as dt
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -49,6 +48,97 @@ def shift(old, new):
     return offset
 
 
+def alignment(old, new, prev_rows, rows, height):
+    """Use independent text anchors when a preview finishes loading late."""
+    def unique(lines):
+        labels = {}
+        for r in lines:
+            text = r["text"].strip()
+            if len(text) >= 3 and .18 < r["y"] < .98:
+                labels[text] = None if text in labels else r
+        return {k: v for k, v in labels.items() if v}
+
+    a, b = unique(prev_rows), unique(rows)
+    anchors = [a[k]["y"] for k in a.keys() & b.keys()
+               if abs(a[k]["x"] - b[k]["x"]) < .015
+               and abs((a[k]["y"] - b[k]["y"]) * height - 720) < 10]
+    if len(anchors) >= 2 and max(anchors) - min(anchors) > .02:
+        return 720, len(anchors)
+    return shift(old, new), len(anchors)
+
+
+def frame_files(folder):
+    images = sorted(folder.glob("[0-9][0-9][0-9][0-9][0-9].png"))
+    if not images:
+        raise ValueError("未找到截图")
+    for i, f in enumerate(images):
+        if int(f.stem) != i or not f.with_suffix(".json").is_file():
+            raise ValueError(f"缺少完整的第 {i:05} 屏 PNG 或 JSON")
+    return images
+
+
+def check_batch(folder):
+    """Emit counts only. Never print OCR content or machine-specific paths."""
+    images = frame_files(folder)
+    if len(images) < 2:
+        raise ValueError("翻页验证至少需要两屏，请用 --limit 2")
+    previous = prev_rows = size = None
+    duplicates, uncertain, moved = [], [], 0
+    for f in images:
+        rows = json.loads(f.with_suffix(".json").read_text())
+        with Image.open(f) as img:
+            w, h = img.size
+            if (size and size != img.size) or w < 1440 or h < 1480:
+                raise ValueError("窗口尺寸变化或过小")
+            size = img.size
+            left = w // 2 - 540
+            sample = np.asarray(img.crop((left, 280, left+1080, h-12))
+                                .convert("L"), dtype=np.int16)[:, 16::12]
+        if previous is not None:
+            try:
+                offset, anchors = alignment(previous, sample, prev_rows, rows, h)
+            except ValueError:
+                offset, anchors = -1, 0
+            if offset == 0:
+                duplicates.append(f.stem)
+            elif offset < 1 or anchors < 2:
+                uncertain.append(f.stem)
+            else:
+                moved += 1
+        previous, prev_rows = sample, rows
+    status = folder / "status.txt"
+    result = dict(frames=len(images), confirmed_moves=moved, repeats=duplicates,
+                  inspect=uncertain, status=status.read_text().strip() if status.exists() else "离线批次")
+    print(json.dumps(result, ensure_ascii=False))
+    return moved > 0 and not uncertain and not duplicates
+
+
+def join_batches(dest, sources):
+    """Keep each original batch intact. Check shared boundaries before use."""
+    if dest.exists() or len(sources) < 2:
+        raise ValueError("指定一个新目录及至少两个连续批次")
+    groups = [frame_files(s) for s in sources]
+    for first, second in zip(groups, groups[1:]):
+        with Image.open(first[-1]) as x, Image.open(second[0]) as y:
+            if x.size != y.size:
+                raise ValueError("批次尺寸不一致")
+            left = x.width//2 - 540
+            def pixels(im):
+                return np.asarray(im.crop((left, 280, left+1080, im.height-12))
+                                  .convert("L"), dtype=np.int16)[:, 16::12]
+            a, b = pixels(x), pixels(y)
+            if np.abs(a-b).mean() > 1 or not np.any(a < 170):
+                raise ValueError("批次边界不是同一屏，请人工核对后再衔接")
+    dest.mkdir(parents=True)
+    n = 0
+    for i, files in enumerate(groups):
+        for f in files[1 if i else 0:]:
+            for suffix in (".png", ".json"):
+                shutil.copyfile(f.with_suffix(suffix), dest / f"{n:05}{suffix}")
+            n += 1
+    print(f"已合并 {n} 屏，请运行 check")
+
+
 def date_label(text, year):
     text = re.sub(r"\s+", "", text)
     if re.fullmatch(r"20\d\d年", text):
@@ -64,7 +154,7 @@ def index_frames(folder):
     frames, labels, words = [], [], []
     pos = 0
     previous = size = year = None
-    for f in sorted(folder.glob("[0-9][0-9][0-9][0-9][0-9].png")):
+    for f in frame_files(folder):
         rows = json.loads(f.with_suffix(".json").read_text())
         with Image.open(f) as image:
             w, h = image.size
@@ -80,8 +170,11 @@ def index_frames(folder):
             if not year:
                 raise ValueError("首屏未识别到年份")
         else:
-            pos += shift(previous, sample)
-        previous = sample
+            try:
+                pos += alignment(previous, sample, prev_rows, rows, h)[0]
+            except ValueError as exc:
+                raise ValueError(f"第 {f.stem} 屏需要核对") from exc
+        previous, prev_rows = sample, rows
         frames.append((pos, f))
         for row in rows:
             x, y = round(row["x"]*w) - left, round(row["y"]*h) - 280
@@ -243,17 +336,24 @@ if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("capture", "prepare", "import"):
+    for name in ("capture", "check", "join", "prepare", "import"):
         cmd = commands.add_parser(name)
         cmd.add_argument("folder", type=outside_repo)
         if name == "capture":
             cmd.add_argument("--limit", type=int, default=1)
+        if name == "join":
+            cmd.add_argument("sources", nargs="+", type=outside_repo)
         if name == "import":
             cmd.add_argument("diary", type=outside_repo)
             cmd.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if args.command == "capture":
         capture(args.folder, args.limit)
+    elif args.command == "check":
+        if not check_batch(args.folder):
+            raise SystemExit(2)
+    elif args.command == "join":
+        join_batches(args.folder, args.sources)
     elif args.command == "prepare":
         prepare(args.folder)
     else:

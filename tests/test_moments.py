@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from PIL import Image, ImageDraw
-from moments import TAG, apply_plan, date_label, outside_repo, prepare
+from moments import TAG, check_batch, join_batches, apply_plan, date_label, outside_repo, prepare
 
 
 class AlbumTests(unittest.TestCase):
@@ -104,3 +104,31 @@ class AlbumTests(unittest.TestCase):
         (self.diary / "imgs").symlink_to(self.folder, target_is_directory=True)
         with self.assertRaises(ValueError):
             apply_plan(self.folder, self.diary, True)
+
+    def test_check_join_and_stall(self):
+        self.generate()
+        # Two independent lines move by one scroll, at different heights.
+        for i in range(2):
+            f = self.folder / f"{i:05}.json"
+            rows = json.loads(f.read_text())
+            rows.append(dict(x=.4, y=(1320 - i*720)/1602, height=.02, text="合成示例"))
+            f.write_text(json.dumps(rows))
+        self.assertTrue(check_batch(self.folder))
+        second = self.folder.parent / "next"
+        second.mkdir()
+        for i in range(2):
+            for ext in ("png", "json"):
+                src = self.folder / f"00001.{ext}"
+                (second / f"{i:05}.{ext}").write_bytes(src.read_bytes())
+        self.assertFalse(check_batch(second))
+        dest = self.folder.parent / "joined"
+        join_batches(dest, [self.folder, second])
+        self.assertEqual(len(list(dest.glob("*.png"))), 3)
+        with self.assertRaises(ValueError):
+            join_batches(self.folder.parent / "wrong", [second, self.folder])
+
+    def test_incomplete_pair(self):
+        self.generate()
+        (self.folder / "00001.json").unlink()
+        with self.assertRaises(ValueError):
+            check_batch(self.folder)
